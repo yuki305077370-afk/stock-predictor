@@ -1,0 +1,389 @@
+"""複数銘柄をまとめて学習し、何日か先の上げ下げを予測する (LightGBM)。
+
+- 当てる対象: horizon 営業日先の終値が今日より高いか (target="direction")、
+  同じ期間に地元の指数 (米国株は S&P500、日本株は日経平均) より上がるか (target="relative")、
+  先 horizon 日の値動きの大きさが直近 horizon 日より大きくなるか (target="volatility")。
+- 材料: 値動き・出来高の指標に加えて、S&P500・日経平均・SOX 指数・VIX・ドル円の動き、
+  出来高が急に増えた日 (決算発表の日に多い) からの日数、曜日と月。
+- 検証: 月ごとのウォークフォワード。各月の初めの時点で答えが出ているデータ
+  (horizon 日先の終値がその月より前に確定している行) だけで学習し、その月の毎日を予測する。
+
+numpy と lightgbm が必要 (pip install lightgbm)。標準ライブラリだけの他のコマンドには影響しない。
+"""
+import datetime
+import math
+
+from . import data
+
+# 市場全体の動きを見るための系列。値は「どの市場の終値か」
+CONTEXT = {"^GSPC": "us", "^N225": "jp", "^SOX": "us", "^VIX": "us", "JPY=X": "fx"}
+HOME_INDEX = {"us": "^GSPC", "jp": "^N225"}
+
+# 監視銘柄に加えて一緒に学習させる銘柄 (半導体・大型株を中心に日米から)
+EXTRA_UNIVERSE = [
+    "AVGO", "TSM", "INTC", "QCOM", "AMAT", "LRCX", "KLAC", "TXN", "ADI", "ASML",
+    "MSFT", "AAPL", "GOOGL", "AMZN", "META",
+    "8035.T", "6857.T", "6146.T", "6920.T", "6723.T", "7203.T", "6758.T", "9984.T",
+    "9983.T", "8306.T", "4502.T", "9432.T", "2802.T", "9020.T",
+]
+
+LGBM_PARAMS = dict(n_estimators=300, learning_rate=0.03, num_leaves=15, min_data_in_leaf=200,
+                   bagging_fraction=0.8, bagging_freq=1, feature_fraction=0.8, lambda_l2=5.0, verbose=-1)
+
+
+def market_of(symbol):
+    return "jp" if symbol.endswith(".T") else "us"
+
+
+def _np():
+    import numpy as np
+    return np
+
+
+class Series:
+    """1銘柄の日足を numpy 配列にしたもの。"""
+
+    def __init__(self, symbol, bars):
+        np = _np()
+        self.symbol = symbol
+        self.dates = np.array([b.date for b in bars])
+        self.open = np.array([b.open for b in bars], dtype=float)
+        self.high = np.array([b.high for b in bars], dtype=float)
+        self.low = np.array([b.low for b in bars], dtype=float)
+        self.close = np.array([b.close for b in bars], dtype=float)
+        self.volume = np.array([b.volume for b in bars], dtype=float)
+
+
+# ---- 計算の部品 (どれも「その日の終値まで」の値だけを使う) ----
+
+def _shift(x, k):
+    np = _np()
+    out = np.full(len(x), np.nan)
+    if k < len(x):
+        out[k:] = x[:len(x) - k]
+    return out
+
+
+def _ret(x, k):
+    return x / _shift(x, k) - 1
+
+
+def _rolling(x, w, fn):
+    np = _np()
+    out = np.full(len(x), np.nan)
+    if len(x) >= w:
+        win = np.lib.stride_tricks.sliding_window_view(x, w)
+        with np.errstate(all="ignore"):
+            out[w - 1:] = fn(win, axis=1)
+    return out
+
+
+def _mean(x, w):
+    return _rolling(x, w, _np().mean)
+
+
+def _std(x, w):
+    return _rolling(x, w, _np().std)
+
+
+def _rsi(close, w=14):
+    np = _np()
+    diff = np.diff(close, prepend=np.nan)
+    gain = _rolling(np.where(diff > 0, diff, 0.0), w, np.sum)
+    loss = _rolling(np.where(diff < 0, -diff, 0.0), w, np.sum)
+    with np.errstate(all="ignore"):
+        r = np.where(gain + loss > 0, gain / (gain + loss), 0.5)
+    r[:w] = np.nan
+    return (r - 0.5) * 2
+
+
+def _days_since(flag, cap=120):
+    """flag が立った日からの営業日数 (上限 cap)。"""
+    out, last = [], None
+    for i, f in enumerate(flag):
+        if f:
+            last = i
+        out.append(cap if last is None else min(cap, i - last))
+    return _np().array(out, dtype=float)
+
+
+def _asof(ctx_dates, dates, strict):
+    """dates の各日に使ってよい ctx の行番号 (なければ -1)。
+    strict=True はその日より前の日付だけ (違う市場の同じ日付は、まだ引けていないことがあるため)。"""
+    return _np().searchsorted(ctx_dates, dates, side="left" if strict else "right") - 1
+
+
+def _take(values, idx):
+    np = _np()
+    out = np.full(len(idx), np.nan)
+    ok = idx >= 0
+    out[ok] = values[idx[ok]]
+    return out
+
+
+def stock_features(s):
+    np = _np()
+    c, v = s.close, s.volume
+    r1 = _ret(c, 1)
+    vol20 = _std(np.nan_to_num(r1), 20)
+    vol60 = _std(np.nan_to_num(r1), 60)
+    logv = np.log1p(v)
+    med60 = _rolling(v, 60, np.median)
+    spike = (v > 3 * med60) & (med60 > 0)
+    with np.errstate(all="ignore"):
+        f = {
+            "ret1": r1, "ret5": _ret(c, 5), "ret20": _ret(c, 20), "ret60": _ret(c, 60),
+            "ret120": _ret(c, 120),
+            "gap5": c / _mean(c, 5) - 1, "gap20": c / _mean(c, 20) - 1, "gap50": c / _mean(c, 50) - 1,
+            "gap200": c / _mean(c, 200) - 1,
+            "rsi14": _rsi(c),
+            "vol20": vol20, "vol_ratio": vol20 / vol60,
+            "volu1": logv - _mean(logv, 20), "volu5": _mean(logv, 5) - _mean(logv, 20),
+            "range5": _mean((s.high - s.low) / c, 5),
+            "open_gap": s.open / _shift(c, 1) - 1,
+            "hi252": c / _rolling(c, 252, np.max) - 1, "lo252": c / _rolling(c, 252, np.min) - 1,
+            "since_spike": _days_since(spike),
+        }
+    f["since_spike"][:60] = np.nan
+    days = [datetime.date.fromisoformat(d) for d in s.dates]
+    f["weekday"] = np.array([d.weekday() for d in days], dtype=float)
+    f["month"] = np.array([d.month for d in days], dtype=float)
+    f["is_jp"] = np.full(len(c), 1.0 if market_of(s.symbol) == "jp" else 0.0)
+    return f
+
+
+def context_features(s, ctx):
+    """市場全体の材料を s の日付に合わせて並べる。"""
+    np = _np()
+    home = market_of(s.symbol)
+    f = {}
+    for sym, mkt in CONTEXT.items():
+        if sym not in ctx:
+            continue
+        cs = ctx[sym]
+        idx = _asof(cs.dates, s.dates, strict=(mkt != home))
+        name = sym.strip("^").replace("=X", "").lower()
+        if sym == "^VIX":
+            f["vix"] = _take(cs.close, idx)
+            f["vix_ret5"] = _take(_ret(cs.close, 5), idx)
+            continue
+        f[name + "_ret1"] = _take(_ret(cs.close, 1), idx)
+        f[name + "_ret5"] = _take(_ret(cs.close, 5), idx)
+        f[name + "_ret20"] = _take(_ret(cs.close, 20), idx)
+        with np.errstate(all="ignore"):
+            f[name + "_gap50"] = _take(cs.close / _mean(cs.close, 50) - 1, idx)
+    hi = HOME_INDEX[home]
+    if hi in ctx:
+        idx = _asof(ctx[hi].dates, s.dates, strict=False)
+        for k in (5, 20, 60):
+            f["rel%d" % k] = _ret(s.close, k) - _take(_ret(ctx[hi].close, k), idx)
+    return f
+
+
+def labels(s, ctx, horizon, target):
+    """horizon 営業日先の答え (1/0、まだ分からなければ NaN)、その答えが確定する日付、先の騰落率。"""
+    np = _np()
+    n = len(s.close)
+    fwd = np.full(n, np.nan)
+    end = np.array([""] * n, dtype=object)
+    if n > horizon:
+        fwd[:n - horizon] = s.close[horizon:] / s.close[:n - horizon] - 1
+        end[:n - horizon] = s.dates[horizon:]
+    excess = fwd
+    if target == "volatility":  # 先 horizon 日の値動きの大きさが、直近 horizon 日より大きくなるか
+        r = _ret(s.close, 1)
+        past = _std(np.nan_to_num(r), horizon)
+        future = np.full(n, np.nan)
+        if n > horizon:
+            future[:n - horizon] = past[horizon:]
+        excess = future - past
+    elif target == "relative":
+        hi = ctx[HOME_INDEX[market_of(s.symbol)]]
+        i0 = _asof(hi.dates, s.dates, strict=False)
+        i1 = np.full(n, -1)
+        i1[:n - horizon] = i0[horizon:]
+        excess = fwd - (_take(hi.close, i1) / _take(hi.close, i0) - 1)
+    y = np.where(np.isnan(excess), np.nan, (excess > 0).astype(float))
+    return y, end, fwd
+
+
+class Panel:
+    """全銘柄の特徴量と答えを縦に積んだ表。"""
+
+    def __init__(self, series, ctx, horizon=20, target="direction", warmup=120):
+        np = _np()
+        self.horizon, self.target = horizon, target
+        cols, rows = None, []
+        for s in series:
+            f = stock_features(s)
+            f.update(context_features(s, ctx))
+            y, end, fwd = labels(s, ctx, horizon, target)
+            if cols is None:
+                cols = sorted(f)
+            keep = np.arange(len(s.close)) >= warmup
+            rows.append((np.column_stack([f.get(c, np.full(len(s.close), np.nan)) for c in cols])[keep],
+                         y[keep], end[keep], fwd[keep], s.dates[keep], np.full(keep.sum(), s.symbol)))
+        self.columns = cols
+        self.X = np.vstack([r[0] for r in rows])
+        self.y = np.concatenate([r[1] for r in rows])
+        self.label_end = np.concatenate([r[2] for r in rows])
+        self.fwd = np.concatenate([r[3] for r in rows])
+        self.dates = np.concatenate([r[4] for r in rows])
+        self.symbols = np.concatenate([r[5] for r in rows])
+
+
+def fit_lgbm(X, y, seed=0):
+    import lightgbm  # scikit-learn なしで使えるよう、素の学習 API を使う
+    params = dict(LGBM_PARAMS, objective="binary", seed=seed, num_threads=0)
+    rounds = params.pop("n_estimators")
+    return lightgbm.train(params, lightgbm.Dataset(X, label=y), num_boost_round=rounds)
+
+
+def _fit_predict(model_name, X_train, y_train, X_test):
+    np = _np()
+    if model_name == "lgbm":
+        return fit_lgbm(X_train, y_train).predict(X_test)
+    if model_name == "logit":
+        mu, sd = np.nanmean(X_train, axis=0), np.nanstd(X_train, axis=0)
+        sd[~(sd > 0)] = 1.0
+        z = np.nan_to_num((X_train - mu) / sd)
+        zt = np.nan_to_num((X_test - mu) / sd)
+        z, zt = np.clip(z, -5, 5), np.clip(zt, -5, 5)
+        w, b = np.zeros(z.shape[1]), 0.0
+        for _ in range(300):
+            p = 1 / (1 + np.exp(-(z @ w + b)))
+            w -= 0.5 * (z.T @ (p - y_train) / len(y_train) + 0.01 * w)
+            b -= 0.5 * float(np.mean(p - y_train))
+        return 1 / (1 + np.exp(-(zt @ w + b)))
+    if model_name == "prior":  # 学習期間に多かった方の割合をそのまま言う (未来を見ない基準)
+        return np.full(len(X_test), float(np.mean(y_train)))
+    raise ValueError("unknown model %r" % model_name)
+
+
+def walk_forward(panel, test_start, model_name="lgbm", test_symbols=None, min_train=2000):
+    """月ごとに学習し直して test_start 以降の各日を予測する。戻り値は {行番号: 上がる確率}。"""
+    np = _np()
+    valid = ~np.isnan(panel.y)
+    in_test = valid & (panel.dates >= test_start)
+    if test_symbols is not None:
+        in_test &= np.isin(panel.symbols, list(test_symbols))
+    months = sorted({d[:7] for d in panel.dates[in_test]})
+    probs = np.full(len(panel.y), np.nan)
+    for m in months:
+        cutoff = m + "-01"
+        train = valid & (panel.label_end < cutoff) & (panel.label_end != "")
+        test = in_test & (np.char.startswith(panel.dates.astype(str), m))
+        if train.sum() < min_train or not test.any():
+            continue
+        probs[test] = _fit_predict(model_name, panel.X[train], panel.y[train], panel.X[test])
+    return probs
+
+
+def score(panel, probs, symbols=None):
+    """銘柄ごとの的中率と基準。基準は、その検証期間に多かった方 (上がる/下がる) を毎日言い続けた場合の的中率。"""
+    np = _np()
+    out = {}
+    done = ~np.isnan(probs)
+    for sym in (symbols if symbols is not None else sorted(set(panel.symbols[done]))):
+        m = done & (panel.symbols == sym)
+        n = int(m.sum())
+        if n == 0:
+            continue
+        y, p, fwd = panel.y[m], probs[m], panel.fwd[m]
+        ups = float(y.sum())
+        pred_up = p > 0.5
+        acc = float(np.mean(pred_up == (y == 1)))
+        base = max(ups, n - ups) / n
+        eff = max(1.0, n / panel.horizon)  # 先の期間が重なるので、独立な答え合わせの数はおよそ n / horizon
+        out[sym] = {
+            "days": n, "accuracy": acc, "baseline": base, "base_rate": ups / n,
+            "edge": acc - base, "stderr": math.sqrt(max(acc * (1 - acc), 1e-9) / eff),
+            "pred_up_share": float(pred_up.mean()),
+            "fwd_when_up": float(np.mean(fwd[pred_up])) if pred_up.any() else None,
+            "fwd_when_down": float(np.mean(fwd[~pred_up])) if (~pred_up).any() else None,
+            "start_date": str(panel.dates[m][0]), "end_date": str(panel.dates[m][-1]),
+        }
+    return out
+
+
+def pooled(results):
+    """銘柄をまとめた的中率と、銘柄ごとの基準を日数で重み付けした基準。"""
+    n = sum(r["days"] for r in results.values())
+    if not n:
+        return None
+    acc = sum(r["accuracy"] * r["days"] for r in results.values()) / n
+    base = sum(r["baseline"] * r["days"] for r in results.values()) / n
+    return {"days": n, "accuracy": acc, "baseline": base, "edge": acc - base}
+
+
+def load_universe(symbols, cache=".cache", period="10y"):
+    """銘柄と市場指標の日足を集める。取れなかった銘柄は飛ばして、その名前を返す。"""
+    series, failed = [], []
+    for sym in symbols:
+        try:
+            bars = data.load_or_fetch(sym, cache, period)
+            if len(bars) > 300:
+                series.append(Series(sym, bars))
+            else:
+                failed.append(sym)
+        except Exception:
+            failed.append(sym)
+    ctx = {}
+    for sym in CONTEXT:
+        try:
+            ctx[sym] = Series(sym, data.load_or_fetch(sym, cache, period))
+        except Exception:
+            failed.append(sym)
+    return series, ctx, failed
+
+
+def predict_latest(panel, series, model_name="lgbm"):
+    """今日 (最新の終値) 時点の予測。答えが出ている行すべてで学習する。"""
+    np = _np()
+    valid = ~np.isnan(panel.y)
+    probs = {}
+    latest_rows = []
+    for s in series:
+        idx = np.where(panel.symbols == s.symbol)[0]
+        if len(idx):
+            latest_rows.append(idx[-1])
+    if not latest_rows:
+        return probs
+    p = _fit_predict(model_name, panel.X[valid], panel.y[valid], panel.X[latest_rows])
+    for row, prob in zip(latest_rows, p):
+        probs[str(panel.symbols[row])] = (float(prob), str(panel.dates[row]))
+    return probs
+
+
+OUTLOOK_HORIZON = 20
+
+
+def outlook(symbols, cache=".cache", period="10y", horizon=OUTLOOK_HORIZON, backtest_from=None):
+    """監視銘柄ごとに「先 horizon 営業日の値動きが直近 horizon 日より大きくなるか」を予測する。
+
+    上げ下げの予測は検証で基準を超えなかったが、値動きの大きさは超えたので、こちらを出す。
+    成績は直近1年 (backtest_from 以降) のウォークフォワードで答え合わせしたもの。
+    """
+    np = _np()
+    universe = list(symbols) + [s for s in EXTRA_UNIVERSE if s not in symbols]
+    series, ctx, _ = load_universe(universe, cache, period)
+    pan = Panel(series, ctx, horizon=horizon, target="volatility")
+    if backtest_from is None:
+        backtest_from = (datetime.date.today() - datetime.timedelta(days=365)).isoformat()
+    stats = score(pan, walk_forward(pan, backtest_from, "lgbm", test_symbols=symbols), symbols)
+    latest = predict_latest(pan, [s for s in series if s.symbol in symbols])
+    out = {}
+    for sym in symbols:
+        if sym not in latest:
+            continue
+        prob, as_of = latest[sym]
+        bt = stats.get(sym, {})
+        out[sym] = {
+            "target": "volatility", "horizon": horizon,
+            "label": "今後%d営業日の値動きの大きさ (直近%d日と比べて)" % (horizon, horizon),
+            "prediction": "大きくなりそう" if prob > 0.5 else "落ち着きそう",
+            "probBigger": round(prob, 4), "asOf": as_of,
+            "backtest": {k: (round(v, 4) if isinstance(v, float) else v) for k, v in bt.items()
+                         if k in ("days", "accuracy", "baseline", "start_date", "end_date")},
+        }
+    return out
