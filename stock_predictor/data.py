@@ -6,6 +6,7 @@ ATLAS の株価ウォッチ (server.py / brief.py) と同じ Yahoo Finance の�
 import csv
 import datetime
 import json
+import time
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
@@ -30,19 +31,22 @@ def fetch_json(url):
         return json.load(res)
 
 
-def parse_chart(payload):
-    """チャート API の応答を Bar のリストにする。値が欠けた日は捨てる。"""
+def parse_chart(payload, now=None):
+    """チャート API の応答を Bar のリストにする。値が欠けた日と、取引中でまだ確定していない当日分は捨てる。"""
     chart = payload.get("chart") or {}
     if chart.get("error"):
         raise ValueError(chart["error"].get("description") or str(chart["error"]))
     result = chart["result"][0]
     offset = datetime.timedelta(seconds=result["meta"].get("gmtoffset", 0))
+    session = (result["meta"].get("currentTradingPeriod") or {}).get("regular") or {}
+    now = time.time() if now is None else now
+    in_session = session.get("start", 0) <= now < session.get("end", 0)
     quote = result["indicators"]["quote"][0]
     adjusted = (result["indicators"].get("adjclose") or [{}])[0].get("adjclose")
     bars = []
     for i, ts in enumerate(result.get("timestamp") or []):
         o, h, l, c = (quote[k][i] for k in ("open", "high", "low", "close"))
-        if None in (o, h, l, c):
+        if None in (o, h, l, c) or (in_session and ts >= session["start"]):
             continue
         # 分割・配当で途切れないよう、調整後終値があればそれに合わせて全体を補正する
         ratio = adjusted[i] / c if adjusted and adjusted[i] and c else 1.0

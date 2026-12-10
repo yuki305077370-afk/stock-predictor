@@ -51,6 +51,16 @@ class DataTest(unittest.TestCase):
         self.assertEqual(len({b.date for b in bars}), 3)
         self.assertEqual(bars[-1].volume, 500)
 
+    def test_drops_unfinished_session(self):
+        payload = chart_payload()
+        t_last = payload["chart"]["result"][0]["timestamp"][3]
+        payload["chart"]["result"][0]["meta"]["currentTradingPeriod"] = {
+            "regular": {"start": t_last - 60, "end": t_last + 23400}}
+        during = data.parse_chart(payload, now=t_last + 7200)
+        after = data.parse_chart(payload, now=t_last + 30000)
+        self.assertEqual([b.close for b in during], [5, 6])  # 取引中の当日分は確定していないので使わない
+        self.assertEqual([b.close for b in after], [5, 6, 14])
+
     def test_chart_error(self):
         with self.assertRaises(ValueError):
             data.parse_chart({"chart": {"error": {"description": "No data found"}, "result": None}})
