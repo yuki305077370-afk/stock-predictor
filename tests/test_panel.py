@@ -51,6 +51,14 @@ class PanelTest(unittest.TestCase):
                                                                   min_train=500)))
         self.assertLess(abs(res["accuracy"] - 0.5), 0.08)
 
+    def test_predict_move_scales_with_volatility(self):
+        calm = self.P.Series("CALM", random_walk(700, seed=4, sd=0.005))
+        wild = self.P.Series("WILD", random_walk(700, seed=5, sd=0.03))
+        pan = self.P.Panel([calm, wild], self._ctx(700), horizon=20, target="volatility")
+        moves = self.P.predict_move(pan, [calm, wild], [calm, wild], 20)
+        self.assertLess(moves["CALM"], 0.06)
+        self.assertGreater(moves["WILD"], 0.06)
+
 
 if __name__ == "__main__":
     unittest.main()
