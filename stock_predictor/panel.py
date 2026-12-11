@@ -564,7 +564,8 @@ def overnight_features(s, us):
 
 
 def predict_range_today(pan, series, targets, warmup=120):
-    """前夜の米国の動きを材料に、今日の高値と安値の幅 (log(高値/安値)) を予測する。{銘柄: (今日の目安, 直近20日の平均)}。"""
+    """今日の高値と安値の幅 (log(高値/安値)) を予測する。{銘柄: (今日の目安, 直近20日の平均)}。
+    効いているのは主にふだんの材料 (最近のブレ・曜日など) で、前夜の米国を足した効果は小さい (誤差 34.5%→34.2%)。"""
     np = _np()
     import lightgbm
     rng = np.concatenate([np.append(np.log(s.high[1:] / s.low[1:]), np.nan)[warmup:] for s in series])
@@ -623,7 +624,7 @@ def morning_japan(symbols, cache=".cache", period="10y", backtest_from=None):
             "probUp": round(prob, 4), "direction": "上昇" if prob > 0.5 else "下落",
             "baseClose": as_of, "usSession": us_last,
             "note": "前夜の動きは寄り付きの値段にほぼ織り込まれるので、寄り付きで買って儲かるという意味ではありません。",
-            # 今日の高値と安値の幅の目安 (騰落率) と、直近20日の平均の幅。2022年6月〜の検証で誤差 38.3%→34.2%
+            # 今日の高値と安値の幅の目安 (騰落率) と、直近20日の平均の幅。2022年6月〜の検証で誤差 38.3%→34.2% (平均の幅をそのまま使う場合と比べて)
             "rangeToday": ranges.get(sym, (None, None))[0], "usualRange": ranges.get(sym, (None, None))[1],
             "backtest": {k: (round(v, 4) if isinstance(v, float) else v) for k, v in bt.items()
                          if k in ("days", "accuracy", "baseline", "start_date", "end_date")},
