@@ -1,0 +1,67 @@
+import json
+import time
+import tempfile
+import unittest
+from pathlib import Path
+
+from stock_predictor import atlas, earnings
+
+try:
+    import numpy  # noqa: F401
+except ImportError:
+    numpy = None
+
+from .helpers import random_walk
+
+
+class EarningsTest(unittest.TestCase):
+    def test_parse_submissions_keeps_only_results_8k(self):
+        block = {"form": ["8-K", "8-K", "10-Q", "8-K"], "items": ["2.02,9.01", "5.02", "", "2.02"],
+                 "filingDate": ["2026-11-17", "2026-10-01", "2026-11-20", "2014-02-01"]}
+        self.assertEqual(earnings.parse_submissions([block]), ["2026-11-17"])
+
+    def test_with_next_uses_known_date_or_estimate(self):
+        past = ["2026-08-26", "2026-11-17"]
+        self.assertEqual(earnings.with_next(past, "2027-02-25")[-1], "2027-02-25")
+        self.assertEqual(earnings.with_next(past, None, today="2026-12-11")[-1], "2027-02-16")
+        self.assertEqual(earnings.with_next([], "2027-02-25"), [])
+
+    def test_fetch_earnings_skips_japanese_and_caches(self):
+        calls = []
+
+        def getter(url):
+            calls.append(url)
+            if url == earnings.TICKERS_URL:
+                return {"0": {"ticker": "NVDA", "cik_str": 1045810}}
+            return {"filings": {"recent": {"form": ["8-K"], "items": ["2.02"], "filingDate": ["2026-11-17"]}}}
+
+        with tempfile.TemporaryDirectory() as d:
+            got = earnings.fetch_earnings(["NVDA", "4661.T"], d, getter=getter)
+            self.assertEqual(got, {"NVDA": ["2026-11-17"]})
+            n = len(calls)
+            self.assertEqual(earnings.fetch_earnings(["NVDA", "4661.T"], d, getter=getter), got)
+            self.assertEqual(len(calls), n)  # 2回目はキャッシュ
+
+    def test_load_next_earnings_from_atlas(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "data.json").write_text(json.dumps({"stocks": [
+                {"symbol": "NVDA", "metrics": {"nextEarnings": int(time.mktime((2027, 2, 25, 12, 0, 0, 0, 0, -1)))}}, {"symbol": "MU", "metrics": {}}]}),
+                encoding="utf-8")
+            got = atlas.load_next_earnings(d)
+            self.assertEqual(list(got), ["NVDA"])
+            self.assertTrue(got["NVDA"] == "2027-02-25")
+
+    @unittest.skipIf(numpy is None, "numpy が必要")
+    def test_earnings_features(self):
+        from stock_predictor import panel
+        s = panel.Series("A", random_walk(60))  # 2024-01-01 から毎日
+        f = panel.earnings_features(s, ["2024-01-10", "2024-02-01"], 5)
+        self.assertEqual(f["earn_to"][0], 9)
+        self.assertEqual(f["earn_in"][0], 0.0)
+        self.assertEqual(f["earn_in"][5], 1.0)  # 1/6 から 1/10 まで4日
+        self.assertEqual(f["earn_since"][10], 1)
+        self.assertTrue(numpy.isnan(f["earn_to"][40]))  # 最後の決算より後は分からない
+
+
+if __name__ == "__main__":
+    unittest.main()

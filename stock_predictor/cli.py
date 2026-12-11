@@ -115,7 +115,8 @@ def _add_outlook(args, preds):
     try:
         from . import panel
         symbols = [p["symbol"] for p in preds if "error" not in p]
-        found = panel.outlook(symbols, args.cache, "10y")
+        found = panel.outlook(symbols, args.cache, "10y",
+                              next_earnings=atlas.load_next_earnings(args.atlas) if getattr(args, "atlas", None) else None)
     except Exception as e:  # numpy / lightgbm が無いときなど。翌日予測はそのまま出す
         print("値動きの大きさ予測はできませんでした: %s" % e, file=sys.stderr)
         return

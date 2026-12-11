@@ -152,6 +152,28 @@ def stock_features(s):
     return f
 
 
+def earnings_features(s, dates, horizon):
+    """次の決算までの日数・前の決算からの日数・先 horizon 営業日に決算が入るか。決算日が無い銘柄は空。
+
+    決算日は数週間前に発表されるので、次の決算日は「その時点で分かっていること」として扱う。
+    """
+    np = _np()
+    n = len(s.close)
+    f = {k: np.full(n, np.nan) for k in ("earn_to", "earn_since", "earn_in")}
+    if not dates:
+        return f
+    d = np.array([datetime.date.fromisoformat(x).toordinal() for x in s.dates])
+    eo = np.array([datetime.date.fromisoformat(x).toordinal() for x in dates])
+    i = np.searchsorted(eo, d, side="left")  # 今日の引け後の発表も「次」に含める
+    nxt = np.where(i < len(eo), eo[np.minimum(i, len(eo) - 1)] - d, np.nan)
+    prev = np.where(i > 0, d - eo[np.maximum(i - 1, 0)], np.nan)
+    nxt[d > eo[-1]] = np.nan
+    f["earn_to"] = np.minimum(nxt, 120)
+    f["earn_since"] = np.minimum(prev, 120)
+    f["earn_in"] = np.where(np.isnan(nxt), np.nan, (nxt < horizon * 1.45).astype(float))
+    return f
+
+
 def context_features(s, ctx):
     """市場全体の材料を s の日付に合わせて並べる。"""
     np = _np()
@@ -210,13 +232,15 @@ def labels(s, ctx, horizon, target):
 class Panel:
     """全銘柄の特徴量と答えを縦に積んだ表。"""
 
-    def __init__(self, series, ctx, horizon=20, target="direction", warmup=120):
+    def __init__(self, series, ctx, horizon=20, target="direction", warmup=120, earnings=None):
         np = _np()
         self.horizon, self.target = horizon, target
         cols, rows = None, []
         for s in series:
             f = stock_features(s)
             f.update(context_features(s, ctx))
+            if earnings is not None:  # {銘柄: [決算日, ...]}。値動きの大きさの予測で使う
+                f.update(earnings_features(s, earnings.get(s.symbol), horizon))
             y, end, fwd = labels(s, ctx, horizon, target)
             if cols is None:
                 cols = sorted(f)
@@ -392,16 +416,24 @@ def predict_move(panel, series, targets, horizon, warmup=120):
     return out
 
 
-def outlook(symbols, cache=".cache", period="10y", horizon=OUTLOOK_HORIZON, backtest_from=None):
+def outlook(symbols, cache=".cache", period="10y", horizon=OUTLOOK_HORIZON, backtest_from=None,
+            next_earnings=None):
     """監視銘柄ごとに「先 horizon 営業日の値動きが直近 horizon 日より大きくなるか」を予測する。
 
     上げ下げの予測は検証で基準を超えなかったが、値動きの大きさは超えたので、こちらを出す。
     成績は直近1年 (backtest_from 以降) のウォークフォワードで答え合わせしたもの。
+    米国株は決算発表日 (SEC) も材料に使う。next_earnings は {銘柄: "YYYY-MM-DD"} の次の決算日。
     """
     np = _np()
     universe = list(symbols) + [s for s in EXTRA_UNIVERSE if s not in symbols]
     series, ctx, _ = load_universe(universe, cache, period)
-    pan = Panel(series, ctx, horizon=horizon, target="volatility")
+    from . import earnings as earn
+    try:
+        past = earn.fetch_earnings(universe, cache)
+    except Exception:
+        past = {}
+    dates = {sym: earn.with_next(d, (next_earnings or {}).get(sym)) for sym, d in past.items()}
+    pan = Panel(series, ctx, horizon=horizon, target="volatility", earnings=dates)
     if backtest_from is None:
         backtest_from = (datetime.date.today() - datetime.timedelta(days=365)).isoformat()
     stats = score(pan, walk_forward(pan, backtest_from, "lgbm", test_symbols=symbols), symbols)
@@ -421,6 +453,7 @@ def outlook(symbols, cache=".cache", period="10y", horizon=OUTLOOK_HORIZON, back
             "probBigger": round(prob, 4), "asOf": as_of,
             # 先 horizon 日の値動きの目安 (±1標準偏差)。過去の検証ではおよそ3回に2回この幅に収まった
             "expectedMove": None if sym not in moves else round(moves[sym], 4),
+            "nextEarnings": dates[sym][-1] if sym in dates else (next_earnings or {}).get(sym),
             "backtest": {k: (round(v, 4) if isinstance(v, float) else v) for k, v in bt.items()
                          if k in ("days", "accuracy", "baseline", "start_date", "end_date")},
         }
