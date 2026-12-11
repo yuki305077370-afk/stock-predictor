@@ -54,7 +54,27 @@ def parse_chart(payload, now=None):
         bars.append(Bar(day, o * ratio, h * ratio, l * ratio, c * ratio, quote["volume"][i] or 0))
     # 同じ日付が重なったら新しい方を残す (取引中の当日分が二重に来ることがある)
     by_date = {b.date: b for b in bars}
+    if not in_session:
+        latest = _closed_bar_from_meta(result["meta"], offset)
+        if latest and (not by_date or latest.date > max(by_date)):
+            by_date[latest.date] = latest
     return [by_date[d] for d in sorted(by_date)]
+
+
+def _closed_bar_from_meta(meta, offset):
+    """引け後しばらくは日足の値が空のままなので、確定した現在値 (meta) で最新の足を作る。
+
+    ATLAS の brief.py と同じ補い方。朝の自動実行で前日の終値が抜けるのを防ぐ。
+    """
+    price, market_time = meta.get("regularMarketPrice"), meta.get("regularMarketTime")
+    if price is None or market_time is None:
+        return None
+    day = (datetime.datetime.fromtimestamp(market_time, datetime.timezone.utc) + offset).date().isoformat()
+    high = meta.get("regularMarketDayHigh") or price
+    low = meta.get("regularMarketDayLow") or price
+    open_ = meta.get("regularMarketOpen") or price
+    return Bar(day, open_, max(high, open_, price), min(low, open_, price), price,
+               meta.get("regularMarketVolume") or 0)
 
 
 def fetch_history(symbol, period="2y", fetcher=fetch_json):

@@ -61,6 +61,27 @@ class DataTest(unittest.TestCase):
         self.assertEqual([b.close for b in during], [5, 6])  # 取引中の当日分は確定していないので使わない
         self.assertEqual([b.close for b in after], [5, 6, 14])
 
+    def test_fills_latest_close_from_meta(self):
+        payload = chart_payload()
+        result = payload["chart"]["result"][0]
+        t_next = result["timestamp"][3] + 86400
+        # 引け直後は最新日の日足が空で、確定値は meta にだけある
+        result["timestamp"].append(t_next)
+        for key in ("open", "high", "low", "close", "volume"):
+            result["indicators"]["quote"][0][key].append(None)
+        result["indicators"]["adjclose"][0]["adjclose"].append(None)
+        result["meta"].update({"regularMarketPrice": 16.0, "regularMarketTime": t_next + 23000,
+                               "regularMarketDayHigh": 16.5, "regularMarketDayLow": 14.5,
+                               "regularMarketVolume": 700,
+                               "currentTradingPeriod": {"regular": {"start": t_next, "end": t_next + 23400}}})
+        during = data.parse_chart(payload, now=t_next + 7200)
+        after = data.parse_chart(payload, now=t_next + 30000)
+        self.assertEqual([b.close for b in during], [5, 6, 14])  # 取引中は meta の値も使わない
+        self.assertEqual([b.close for b in after], [5, 6, 14, 16.0])
+        self.assertEqual((after[-1].high, after[-1].low, after[-1].volume), (16.5, 14.5, 700))
+        # 日足にすでにある日は meta で上書きしない
+        self.assertEqual([b.close for b in data.parse_chart(chart_payload())], [5, 6, 14])
+
     def test_chart_error(self):
         with self.assertRaises(ValueError):
             data.parse_chart({"chart": {"error": {"description": "No data found"}, "result": None}})
