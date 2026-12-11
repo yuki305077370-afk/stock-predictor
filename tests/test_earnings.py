@@ -74,6 +74,20 @@ class EarningsTest(unittest.TestCase):
         self.assertNotIn("2024-07-30", est)  # 推定したその年の日付は使わない
         self.assertEqual(est[-1], "2026-01-28")
 
+    def test_earnings_move(self):
+        dates = ["2024-01-%02d" % i for i in range(1, 31)] + ["2024-02-%02d" % i for i in range(1, 29)]
+        closes = [100.0 * (1.01 if i % 2 else 0.99) ** 1 for i in range(len(dates))]  # ふだんは ±1%
+        closes[40] = 110.0  # 決算の翌日に +10%
+        earn_dates = [dates[39]]
+        r = earnings.reactions(dates, closes, earn_dates)
+        self.assertEqual(len(r), 1)
+        self.assertAlmostEqual(r[0][1], 110.0 / closes[38] - 1)
+        m = earnings.earnings_move(dates, closes, earn_dates, pool_ratio=1.6)
+        # 過去が4回未満なら全銘柄の倍率×ふだんのブレだけ
+        self.assertGreater(m["typical"], 0)
+        self.assertAlmostEqual(m["range80"], round(m["typical"] * earnings.EARNINGS_RANGE80, 4), places=3)
+        self.assertEqual(len(m["pastMoves"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

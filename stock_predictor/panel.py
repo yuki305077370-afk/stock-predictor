@@ -462,6 +462,9 @@ def outlook(symbols, cache=".cache", period="10y", horizon=OUTLOOK_HORIZON, back
     moves = predict_move(pan, series, mine, horizon)
     week = Panel(series, ctx, horizon=5, target="volatility", earnings=dates)
     moves_1w = predict_move(week, series, mine, 5)
+    # 米国株は次の決算の日の値動きの目安も出す (SEC の過去の決算日から)
+    closes = {s.symbol: (list(s.dates), [float(x) for x in s.close]) for s in series if s.symbol in past}
+    ratio = earn.pool_ratio(closes, past)
     out = {}
     for sym in symbols:
         if sym not in latest:
@@ -480,6 +483,9 @@ def outlook(symbols, cache=".cache", period="10y", horizon=OUTLOOK_HORIZON, back
             "range80": None if sym not in moves else round(moves[sym] * RANGE80.get(horizon, 1.4), 4),
             "range80_1w": None if sym not in moves_1w else round(moves_1w[sym] * RANGE80[5], 4),
             "nextEarnings": dates[sym][-1] if sym in dates else (next_earnings or {}).get(sym),
+            # 次の決算の日 (前日の終値→翌日の終値) の動きの目安。typical は半分の確率でこれ以内、range80 は80%
+            "earningsMove": (earn.earnings_move(*closes[sym], past[sym], ratio) if sym in closes and past.get(sym)
+                             else None),
             "backtest": {k: (round(v, 4) if isinstance(v, float) else v) for k, v in bt.items()
                          if k in ("days", "accuracy", "baseline", "start_date", "end_date")},
         }

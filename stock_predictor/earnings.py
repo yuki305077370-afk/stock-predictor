@@ -111,3 +111,54 @@ def estimate_japan(dates, volumes, today=None, next_date=None):
     if next_date and next_date > today:
         return past + [next_date]
     return past + [d for d in projected if d > today][:1]
+
+
+EARNINGS_RANGE80 = 2.0  # 目安 (中央値) に掛けると80%の確率で収まる幅。2017〜2022年5月で決め、2022年6月〜で 78.7% 収まった
+
+
+def reactions(dates, closes, earnings_dates):
+    """決算ごとの反応 (決算日の前日の終値→翌日の終値の動きの絶対値) と、そのときのふだんの2日分のブレ。"""
+    import math
+    pos = {d: i for i, d in enumerate(dates)}
+    out = []
+    for d in earnings_dates:
+        i = pos.get(d)
+        if i is None or i < 21 or i + 1 >= len(closes):
+            continue
+        r = [math.log(closes[j] / closes[j - 1]) for j in range(i - 20, i)]
+        m = sum(r) / len(r)
+        usual = math.sqrt(sum((x - m) ** 2 for x in r) / len(r)) * math.sqrt(2)
+        out.append((d, abs(closes[i + 1] / closes[i - 1] - 1), usual))
+    return out
+
+
+def earnings_move(dates, closes, earnings_dates, pool_ratio):
+    """次の決算の日 (前日→翌日の2日) の値動きの目安 (半分の確率でこれ以内)。
+
+    その銘柄の過去8回の反応の中央値と、「全銘柄で決算の反応はふだんの何倍か (pool_ratio)」×今のふだんのブレ、の
+    幾何平均。米国大型株約110銘柄の 2022年6月〜の検証で、どちらか片方より誤差が小さく、49% が目安以内に収まった。
+    """
+    import math
+    import statistics
+    past = [a for d, a, _ in reactions(dates, closes, earnings_dates)]
+    r = [math.log(closes[j] / closes[j - 1]) for j in range(len(closes) - 20, len(closes))]
+    m = sum(r) / len(r)
+    usual = math.sqrt(sum((x - m) ** 2 for x in r) / len(r)) * math.sqrt(2)
+    pooled = pool_ratio * usual
+    if len(past) >= 4 and statistics.median(past[-8:]) > 0:
+        typical = math.sqrt(statistics.median(past[-8:]) * pooled)
+    else:
+        typical = pooled
+    return {"typical": round(typical, 4), "range80": round(typical * EARNINGS_RANGE80, 4),
+            "pastMoves": [round(a, 4) for a in past[-8:]]}
+
+
+def pool_ratio(series_dates_closes, earnings_by_symbol):
+    """全銘柄の決算の反応が、ふだんの2日分のブレの何倍か (中央値)。データが足りなければ研究で得た 1.6。"""
+    import statistics
+    ratios = []
+    for sym, (dates, closes) in series_dates_closes.items():
+        for _, a, usual in reactions(dates, closes, earnings_by_symbol.get(sym, [])):
+            if usual > 0:
+                ratios.append(a / usual)
+    return statistics.median(ratios) if len(ratios) >= 50 else 1.6
