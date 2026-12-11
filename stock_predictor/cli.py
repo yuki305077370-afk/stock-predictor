@@ -3,7 +3,8 @@
   python -m stock_predictor fetch NVDA --out data/NVDA.csv
   python -m stock_predictor backtest NVDA [--model all] [--csv data/NVDA.csv]
   python -m stock_predictor predict NVDA 4661.T [--model logistic] [--news]
-  python -m stock_predictor watchlist --atlas C:\\Users\\<you>\\株価 [--write]
+  python -m stock_predictor watchlist --atlas C:\\Users\\<you>\\株価 [--write] [--outlook]
+  python -m stock_predictor evaluate NVDA 4661.T --target volatility --horizons 5 20
 """
 import argparse
 import json
@@ -99,12 +100,57 @@ def cmd_watchlist(args):
     news_map = atlas.load_news(args.atlas)
     args.news = not args.no_news
     preds = _predict_many(args, watchlist, news_map, news_query)
+    if args.outlook:
+        _add_outlook(args, preds)
     if args.json:
         print(json.dumps(preds, ensure_ascii=False, indent=2))
     else:
         _print_predictions(preds)
     if args.write:
         print("保存しました: %s" % atlas.write_predictions(args.atlas, preds))
+
+
+def _add_outlook(args, preds):
+    """4週間先の値動きの大きさ予測を、各銘柄の予測に "outlook" として足す (既存の項目は変えない)。"""
+    try:
+        from . import panel
+        symbols = [p["symbol"] for p in preds if "error" not in p]
+        found = panel.outlook(symbols, args.cache, "10y")
+    except Exception as e:  # numpy / lightgbm が無いときなど。翌日予測はそのまま出す
+        print("値動きの大きさ予測はできませんでした: %s" % e, file=sys.stderr)
+        return
+    for p in preds:
+        if p.get("symbol") in found:
+            p["outlook"] = found[p["symbol"]]
+
+
+def cmd_evaluate(args):
+    from . import panel
+    symbols = list(args.symbols)
+    if args.atlas:
+        symbols += [s for s, _ in atlas.load_watchlist(args.atlas)[0] if s not in symbols]
+    if not symbols:
+        raise SystemExit("銘柄か --atlas を指定してください")
+    universe = symbols + ([s for s in panel.EXTRA_UNIVERSE if s not in symbols] if not args.solo else [])
+    series, ctx, failed = panel.load_universe(universe, args.cache, args.period)
+    if failed:
+        print("取得できなかった銘柄: %s" % ", ".join(failed))
+    print("%d 銘柄で学習、%s 以降を月ごとに学習し直して予測 (対象: %s)" % (len(series), args.test_start, args.target))
+    print("%-8s %-6s %4s %7s %7s %7s %6s" % ("銘柄", "model", "何日先", "的中率", "基準", "差", "日数"))
+    rows = []
+    for h in args.horizons:
+        pan = panel.Panel(series, ctx, horizon=h, target=args.target)
+        for m in args.models:
+            res = panel.score(pan, panel.walk_forward(pan, args.test_start, m))
+            mine = {s: res[s] for s in symbols if s in res}
+            for s, r in list(mine.items()) + [("(監視計)", panel.pooled(mine)), ("(全銘柄)", panel.pooled(res))]:
+                if r:
+                    rows.append(dict(r, symbol=s, model=m, horizon=h))
+                    print("%-8s %-6s %4d %6.1f%% %6.1f%% %+6.1f %6d" % (
+                        s, m, h, r["accuracy"] * 100, r["baseline"] * 100, r["edge"] * 100, r["days"]))
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+    print("基準 = 検証期間に多かった方を毎日言い続けた場合の的中率。先の期間が重なるので、何日先が長いほど偶然の振れ幅も大きくなります。")
 
 
 def build_parser():
@@ -144,8 +190,22 @@ def build_parser():
     w.add_argument("--model", default="logistic", choices=list(MODELS))
     w.add_argument("--no-news", action="store_true", help="data.json にないニュースを取りに行かない")
     w.add_argument("--write", action="store_true", help="結果を ATLAS フォルダの predictions.json に保存")
+    w.add_argument("--outlook", action="store_true",
+                   help="4週間先の値動きの大きさの予測も足す (numpy と lightgbm が必要)")
     common(w)
     w.set_defaults(func=cmd_watchlist)
+
+    ev = sub.add_parser("evaluate", help="複数銘柄で学習する LightGBM を何日か先についてウォークフォワード検証")
+    ev.add_argument("symbols", nargs="*")
+    ev.add_argument("--atlas", help="ATLAS 株価フォルダ (監視銘柄を対象に加える)")
+    ev.add_argument("--target", default="direction", choices=["direction", "relative", "volatility"],
+                    help="direction=上がるか / relative=指数に勝つか / volatility=値動きが大きくなるか")
+    ev.add_argument("--horizons", type=int, nargs="+", default=[1, 5, 20], help="何営業日先か")
+    ev.add_argument("--models", nargs="+", default=["lgbm", "prior"], choices=["lgbm", "logit", "prior"])
+    ev.add_argument("--test-start", default="2022-06-03", help="この日以降の予測で答え合わせする")
+    ev.add_argument("--solo", action="store_true", help="一緒に学習させる銘柄を足さない")
+    common(ev)
+    ev.set_defaults(func=cmd_evaluate, period="10y")
     return p
 
 
