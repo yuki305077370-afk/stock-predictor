@@ -431,6 +431,40 @@ def predict_move(panel, series, targets, horizon, warmup=120):
     return out
 
 
+def move_backtest(panel, series, targets, horizon, start, warmup=120):
+    """値動きの幅の予測を start 以降で月ごとに作り直して答え合わせする。
+
+    {銘柄: {"days": 日数, "within80": 80%の範囲 (range80) に実際の騰落率が収まった割合}}。80% に近いほど幅の予測が正直。
+    キオクシアのように、全体の傾向に引っぱられて幅を小さめに出しがちな銘柄を見分けるため。
+    """
+    np = _np()
+    import lightgbm
+    past = np.concatenate([_vol_series(s, horizon)[0][warmup:] for s in series])
+    future = np.concatenate([_vol_series(s, horizon)[1][warmup:] for s in series])
+    fwd = np.concatenate([np.append(s.close[horizon:] / s.close[:-horizon] - 1, np.full(horizon, np.nan))[warmup:]
+                          for s in series])
+    ok = (past > 0) & (future > 0)
+    with np.errstate(all="ignore"):
+        y = np.log(future) - np.log(past)
+    params = dict(LGBM_PARAMS, objective="regression_l1", seed=0, num_threads=0)
+    rounds = params.pop("n_estimators")
+    names = {s.symbol for s in targets}
+    want = np.isin(panel.symbols, list(names)) & (panel.dates >= start) & ok & np.isfinite(fwd)
+    hit = np.full(len(y), np.nan)
+    for m in sorted({d[:7] for d in panel.dates[want]}):
+        te = want & np.char.startswith(panel.dates.astype(str), m)
+        tr = ok & (panel.label_end < m + "-01") & (panel.label_end != "")
+        bst = lightgbm.train(params, lightgbm.Dataset(panel.X[tr], label=y[tr]), num_boost_round=rounds)
+        band = past[te] * np.exp(bst.predict(panel.X[te])) * horizon ** 0.5 * RANGE80.get(horizon, 1.4)
+        hit[te] = np.abs(fwd[te]) <= band
+    out = {}
+    for sym in names:
+        k = (panel.symbols == sym) & np.isfinite(hit)
+        if k.sum():
+            out[sym] = {"days": int(k.sum()), "within80": round(float(hit[k].mean()), 4)}
+    return out
+
+
 def outlook(symbols, cache=".cache", period="10y", horizon=OUTLOOK_HORIZON, backtest_from=None,
             next_earnings=None):
     """監視銘柄ごとに「先 horizon 営業日の値動きが直近 horizon 日より大きくなるか」を予測する。
@@ -462,6 +496,10 @@ def outlook(symbols, cache=".cache", period="10y", horizon=OUTLOOK_HORIZON, back
     moves = predict_move(pan, series, mine, horizon)
     week = Panel(series, ctx, horizon=5, target="volatility", earnings=dates)
     moves_1w = predict_move(week, series, mine, 5)
+    try:
+        move_bt = move_backtest(pan, series, mine, horizon, backtest_from)
+    except Exception:
+        move_bt = {}
     # 米国株は次の決算の日の値動きの目安も出す (SEC の過去の決算日から)
     closes = {s.symbol: (list(s.dates), [float(x) for x in s.close]) for s in series if s.symbol in past}
     ratio = earn.pool_ratio(closes, past)
@@ -482,6 +520,8 @@ def outlook(symbols, cache=".cache", period="10y", horizon=OUTLOOK_HORIZON, back
             # 80%の確率で収まる範囲 (騰落率)。range80=0.3 なら -30%〜+30%
             "range80": None if sym not in moves else round(moves[sym] * RANGE80.get(horizon, 1.4), 4),
             "range80_1w": None if sym not in moves_1w else round(moves_1w[sym] * RANGE80[5], 4),
+            # 直近1年の答え合わせ: range80 に実際の騰落率が収まった割合 (80% に近いほど正直、低いと幅が小さすぎ)
+            "rangeBacktest": move_bt.get(sym),
             "nextEarnings": dates[sym][-1] if sym in dates else (next_earnings or {}).get(sym),
             # 次の決算の日 (前日の終値→翌日の終値) の動きの目安。typical は半分の確率でこれ以内、range80 は80%
             "earningsMove": (earn.earnings_move(*closes[sym], past[sym], ratio) if sym in closes and past.get(sym)
