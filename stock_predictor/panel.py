@@ -448,6 +448,11 @@ def outlook(symbols, cache=".cache", period="10y", horizon=OUTLOOK_HORIZON, back
     except Exception:
         past = {}
     dates = {sym: earn.with_next(d, (next_earnings or {}).get(sym)) for sym, d in past.items()}
+    for s in series:  # 日本株は出来高から推定した予定日
+        if market_of(s.symbol) == "jp":
+            est = earn.estimate_japan(list(s.dates), list(s.volume), next_date=(next_earnings or {}).get(s.symbol))
+            if est:
+                dates[s.symbol] = est
     pan = Panel(series, ctx, horizon=horizon, target="volatility", earnings=dates)
     if backtest_from is None:
         backtest_from = (datetime.date.today() - datetime.timedelta(days=365)).isoformat()

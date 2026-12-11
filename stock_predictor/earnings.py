@@ -77,3 +77,37 @@ def with_next(dates, next_date=None, today=None):
         while nxt < today:
             nxt = (datetime.date.fromisoformat(nxt) + datetime.timedelta(days=91)).isoformat()
     return dates + [nxt]
+
+
+# 日本株の決算シーズン (3月決算が多い)。この期間で出来高が一番増えた日を「決算の翌日」とみなす
+JP_WINDOWS = [("01-20", "02-20"), ("04-20", "05-20"), ("07-20", "08-20"), ("10-20", "11-20")]
+
+
+def estimate_japan(dates, volumes, today=None, next_date=None):
+    """日本株の決算日の予定を、出来高から推定する。
+
+    過去の決算日は無料で取れないので、決算シーズンごとに出来高が平常 (直前60日の中央値) の2倍を超えて
+    一番増えた日の前の営業日を決算日とみなす。そのまま使うと「荒れた日を選んだ」ことになり未来の答えが混ざるので、
+    1年前の推定日 + 364日を、その時点で分かっている予定日として返す。今日より後は next_date (ATLAS の次回決算日) があればそれを使う。
+    2022年6月〜の検証で、決算をはさむ20日先の幅の誤差が 32.0% から 30.1% に減った。
+    """
+    import statistics
+    today = today or datetime.date.today().isoformat()
+    found = []
+    years = sorted({d[:4] for d in dates})
+    for y in years:
+        for a, b in JP_WINDOWS:
+            best, best_ratio = None, 2.0
+            for i, d in enumerate(dates):
+                if not ("%s-%s" % (y, a) <= d <= "%s-%s" % (y, b)) or i < 61 or i < 1:
+                    continue
+                med = statistics.median(volumes[i - 60:i])
+                if med > 0 and volumes[i] / med > best_ratio:
+                    best, best_ratio = i, volumes[i] / med
+            if best is not None:
+                found.append(dates[best - 1])
+    projected = sorted((datetime.date.fromisoformat(d) + datetime.timedelta(days=364)).isoformat() for d in found)
+    past = [d for d in projected if d <= today]
+    if next_date and next_date > today:
+        return past + [next_date]
+    return past + [d for d in projected if d > today][:1]

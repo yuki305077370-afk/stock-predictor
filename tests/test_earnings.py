@@ -62,6 +62,18 @@ class EarningsTest(unittest.TestCase):
         self.assertEqual(f["earn_since"][10], 1)
         self.assertTrue(numpy.isnan(f["earn_to"][40]))  # 最後の決算より後は分からない
 
+    def test_estimate_japan_projects_last_year(self):
+        import datetime
+        start = datetime.date(2024, 1, 1)
+        dates = [(start + datetime.timedelta(days=i)).isoformat() for i in range(800)]
+        volumes = [100.0] * 800
+        spike = dates.index("2024-07-31")
+        volumes[spike] = 500.0  # 2024-07-30 の決算の翌日に出来高が5倍
+        est = earnings.estimate_japan(dates, volumes, today="2025-12-01", next_date="2026-01-28")
+        self.assertIn("2025-07-29", est)  # 1年前の推定日 + 364日
+        self.assertNotIn("2024-07-30", est)  # 推定したその年の日付は使わない
+        self.assertEqual(est[-1], "2026-01-28")
+
 
 if __name__ == "__main__":
     unittest.main()
