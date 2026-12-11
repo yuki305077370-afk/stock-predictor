@@ -10,7 +10,7 @@ import argparse
 import json
 import sys
 
-from . import atlas, data, news
+from . import atlas, data, grade, news
 from .backtest import run_backtest
 from .models import MODELS, make_model
 from .predict import predict_symbol
@@ -108,6 +108,21 @@ def cmd_watchlist(args):
         _print_predictions(preds)
     if args.write:
         print("保存しました: %s" % atlas.write_predictions(args.atlas, preds))
+        if args.history:
+            grade.save_history(preds, args.history)  # あとで答え合わせするために残す
+
+
+def cmd_grade(args):
+    history = grade.load_history(args.history)
+    if not history:
+        print("%s に予測の記録がありません (watchlist --write のたびに記録されます)" % args.history)
+        return
+    tally = grade.grade(history, lambda s: data.load_or_fetch(s, args.cache, "1y"))
+    print("記録 %d 日分 (%s〜%s) のうち、答えが出たものの採点" % (len(history), history[0]["date"], history[-1]["date"]))
+    for key, (hit, n) in tally.items():
+        print("  %s: %d / %d 回 (%.0f%%)" % (key, hit, n, 100.0 * hit / n))
+    if not tally:
+        print("  まだ答えが出た予測がありません")
 
 
 def _add_outlook(args, preds):
@@ -115,13 +130,22 @@ def _add_outlook(args, preds):
     try:
         from . import panel
         symbols = [p["symbol"] for p in preds if "error" not in p]
-        found = panel.outlook(symbols, args.cache, "10y")
+        found = panel.outlook(symbols, args.cache, "10y",
+                              next_earnings=atlas.load_next_earnings(args.atlas) if getattr(args, "atlas", None) else None)
     except Exception as e:  # numpy / lightgbm が無いときなど。翌日予測はそのまま出す
         print("値動きの大きさ予測はできませんでした: %s" % e, file=sys.stderr)
         return
     for p in preds:
         if p.get("symbol") in found:
             p["outlook"] = found[p["symbol"]]
+    try:
+        morning = panel.morning_japan(symbols, args.cache, "10y")
+    except Exception as e:
+        print("日本株の今朝の予報はできませんでした: %s" % e, file=sys.stderr)
+        morning = {}
+    for p in preds:
+        if p.get("symbol") in morning:
+            p["morning"] = morning[p["symbol"]]
 
 
 def cmd_evaluate(args):
@@ -190,10 +214,16 @@ def build_parser():
     w.add_argument("--model", default="logistic", choices=list(MODELS))
     w.add_argument("--no-news", action="store_true", help="data.json にないニュースを取りに行かない")
     w.add_argument("--write", action="store_true", help="結果を ATLAS フォルダの predictions.json に保存")
+    w.add_argument("--history", default="history", help="予測の記録先 (空文字で記録しない)")
     w.add_argument("--outlook", action="store_true",
                    help="4週間先の値動きの大きさの予測も足す (numpy と lightgbm が必要)")
     common(w)
     w.set_defaults(func=cmd_watchlist)
+
+    g = sub.add_parser("grade", help="記録した予測を実際の値動きと答え合わせ")
+    g.add_argument("--history", default="history")
+    g.add_argument("--cache", default=".cache")
+    g.set_defaults(func=cmd_grade)
 
     ev = sub.add_parser("evaluate", help="複数銘柄で学習する LightGBM を何日か先についてウォークフォワード検証")
     ev.add_argument("symbols", nargs="*")

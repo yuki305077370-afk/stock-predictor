@@ -144,11 +144,42 @@ def stock_features(s):
             "hi252": c / _rolling(c, 252, np.max) - 1, "lo252": c / _rolling(c, 252, np.min) - 1,
             "since_spike": _days_since(spike),
         }
+        # 文献 (HAR 型の実現ボラ) で値動きの大きさの予測に効くとされる指標。1週間先の幅の誤差が 59% から 48% に減った
+        hl = np.log(s.high / s.low) ** 2 / (4 * np.log(2))  # 高値と安値の差から測るブレ (Parkinson)
+        co = np.log(c / s.open)
+        gk = 0.5 * np.log(s.high / s.low) ** 2 - (2 * np.log(2) - 1) * co ** 2  # Garman-Klass
+        r0 = np.nan_to_num(r1)
+        f.update({"rv1": np.abs(r1), "rv5": np.sqrt(_mean(r0 ** 2, 5)), "rv22": np.sqrt(_mean(r0 ** 2, 22)),
+                  "pk5": np.sqrt(_mean(hl, 5)), "pk22": np.sqrt(_mean(hl, 22)),
+                  "gk22": np.sqrt(np.maximum(_mean(gk, 22), 0)),
+                  "down22": np.sqrt(_mean(np.where(r0 < 0, r0, 0.0) ** 2, 22))})
     f["since_spike"][:60] = np.nan
     days = [datetime.date.fromisoformat(d) for d in s.dates]
     f["weekday"] = np.array([d.weekday() for d in days], dtype=float)
     f["month"] = np.array([d.month for d in days], dtype=float)
     f["is_jp"] = np.full(len(c), 1.0 if market_of(s.symbol) == "jp" else 0.0)
+    return f
+
+
+def earnings_features(s, dates, horizon):
+    """次の決算までの日数・前の決算からの日数・先 horizon 営業日に決算が入るか。決算日が無い銘柄は空。
+
+    決算日は数週間前に発表されるので、次の決算日は「その時点で分かっていること」として扱う。
+    """
+    np = _np()
+    n = len(s.close)
+    f = {k: np.full(n, np.nan) for k in ("earn_to", "earn_since", "earn_in")}
+    if not dates:
+        return f
+    d = np.array([datetime.date.fromisoformat(x).toordinal() for x in s.dates])
+    eo = np.array([datetime.date.fromisoformat(x).toordinal() for x in dates])
+    i = np.searchsorted(eo, d, side="left")  # 今日の引け後の発表も「次」に含める
+    nxt = np.where(i < len(eo), eo[np.minimum(i, len(eo) - 1)] - d, np.nan)
+    prev = np.where(i > 0, d - eo[np.maximum(i - 1, 0)], np.nan)
+    nxt[d > eo[-1]] = np.nan
+    f["earn_to"] = np.minimum(nxt, 120)
+    f["earn_since"] = np.minimum(prev, 120)
+    f["earn_in"] = np.where(np.isnan(nxt), np.nan, (nxt < horizon * 1.45).astype(float))
     return f
 
 
@@ -210,13 +241,18 @@ def labels(s, ctx, horizon, target):
 class Panel:
     """全銘柄の特徴量と答えを縦に積んだ表。"""
 
-    def __init__(self, series, ctx, horizon=20, target="direction", warmup=120):
+    def __init__(self, series, ctx, horizon=20, target="direction", warmup=120, earnings=None,
+                 extra_features=None):
         np = _np()
         self.horizon, self.target = horizon, target
         cols, rows = None, []
         for s in series:
             f = stock_features(s)
             f.update(context_features(s, ctx))
+            if earnings is not None:  # {銘柄: [決算日, ...]}。値動きの大きさの予測で使う
+                f.update(earnings_features(s, earnings.get(s.symbol), horizon))
+            if extra_features is not None:  # s を受け取って {名前: 配列} を返す関数
+                f.update(extra_features(s))
             y, end, fwd = labels(s, ctx, horizon, target)
             if cols is None:
                 cols = sorted(f)
@@ -356,6 +392,9 @@ def predict_latest(panel, series, model_name="lgbm"):
 
 
 OUTLOOK_HORIZON = 20
+# 「80%の確率でこの範囲」にするための ±1σ への掛け目。株価は正規分布より大きく動く日が多いので 1.28 では足りない。
+# 2022年6月〜2023年5月の予測の実績で決め、2023年6月以降で 20日先 79.4%・5日先 77.7% 収まった
+RANGE80 = {20: 1.40, 5: 1.60}
 
 
 def _vol_series(s, horizon):
@@ -392,22 +431,78 @@ def predict_move(panel, series, targets, horizon, warmup=120):
     return out
 
 
-def outlook(symbols, cache=".cache", period="10y", horizon=OUTLOOK_HORIZON, backtest_from=None):
+def move_backtest(panel, series, targets, horizon, start, warmup=120):
+    """値動きの幅の予測を start 以降で月ごとに作り直して答え合わせする。
+
+    {銘柄: {"days": 日数, "within80": 80%の範囲 (range80) に実際の騰落率が収まった割合}}。80% に近いほど幅の予測が正直。
+    キオクシアのように、全体の傾向に引っぱられて幅を小さめに出しがちな銘柄を見分けるため。
+    """
+    np = _np()
+    import lightgbm
+    past = np.concatenate([_vol_series(s, horizon)[0][warmup:] for s in series])
+    future = np.concatenate([_vol_series(s, horizon)[1][warmup:] for s in series])
+    fwd = np.concatenate([np.append(s.close[horizon:] / s.close[:-horizon] - 1, np.full(horizon, np.nan))[warmup:]
+                          for s in series])
+    ok = (past > 0) & (future > 0)
+    with np.errstate(all="ignore"):
+        y = np.log(future) - np.log(past)
+    params = dict(LGBM_PARAMS, objective="regression_l1", seed=0, num_threads=0)
+    rounds = params.pop("n_estimators")
+    names = {s.symbol for s in targets}
+    want = np.isin(panel.symbols, list(names)) & (panel.dates >= start) & ok & np.isfinite(fwd)
+    hit = np.full(len(y), np.nan)
+    for m in sorted({d[:7] for d in panel.dates[want]}):
+        te = want & np.char.startswith(panel.dates.astype(str), m)
+        tr = ok & (panel.label_end < m + "-01") & (panel.label_end != "")
+        bst = lightgbm.train(params, lightgbm.Dataset(panel.X[tr], label=y[tr]), num_boost_round=rounds)
+        band = past[te] * np.exp(bst.predict(panel.X[te])) * horizon ** 0.5 * RANGE80.get(horizon, 1.4)
+        hit[te] = np.abs(fwd[te]) <= band
+    out = {}
+    for sym in names:
+        k = (panel.symbols == sym) & np.isfinite(hit)
+        if k.sum():
+            out[sym] = {"days": int(k.sum()), "within80": round(float(hit[k].mean()), 4)}
+    return out
+
+
+def outlook(symbols, cache=".cache", period="10y", horizon=OUTLOOK_HORIZON, backtest_from=None,
+            next_earnings=None):
     """監視銘柄ごとに「先 horizon 営業日の値動きが直近 horizon 日より大きくなるか」を予測する。
 
     上げ下げの予測は検証で基準を超えなかったが、値動きの大きさは超えたので、こちらを出す。
     成績は直近1年 (backtest_from 以降) のウォークフォワードで答え合わせしたもの。
+    米国株は決算発表日 (SEC) も材料に使う。next_earnings は {銘柄: "YYYY-MM-DD"} の次の決算日。
     """
     np = _np()
     universe = list(symbols) + [s for s in EXTRA_UNIVERSE if s not in symbols]
     series, ctx, _ = load_universe(universe, cache, period)
-    pan = Panel(series, ctx, horizon=horizon, target="volatility")
+    from . import earnings as earn
+    try:
+        past = earn.fetch_earnings(universe, cache)
+    except Exception:
+        past = {}
+    dates = {sym: earn.with_next(d, (next_earnings or {}).get(sym)) for sym, d in past.items()}
+    for s in series:  # 日本株は出来高から推定した予定日
+        if market_of(s.symbol) == "jp":
+            est = earn.estimate_japan(list(s.dates), list(s.volume), next_date=(next_earnings or {}).get(s.symbol))
+            if est:
+                dates[s.symbol] = est
+    pan = Panel(series, ctx, horizon=horizon, target="volatility", earnings=dates)
     if backtest_from is None:
         backtest_from = (datetime.date.today() - datetime.timedelta(days=365)).isoformat()
     stats = score(pan, walk_forward(pan, backtest_from, "lgbm", test_symbols=symbols), symbols)
     mine = [s for s in series if s.symbol in symbols]
     latest = predict_latest(pan, mine)
     moves = predict_move(pan, series, mine, horizon)
+    week = Panel(series, ctx, horizon=5, target="volatility", earnings=dates)
+    moves_1w = predict_move(week, series, mine, 5)
+    try:
+        move_bt = move_backtest(pan, series, mine, horizon, backtest_from)
+    except Exception:
+        move_bt = {}
+    # 米国株は次の決算の日の値動きの目安も出す (SEC の過去の決算日から)
+    closes = {s.symbol: (list(s.dates), [float(x) for x in s.close]) for s in series if s.symbol in past}
+    ratio = earn.pool_ratio(closes, past)
     out = {}
     for sym in symbols:
         if sym not in latest:
@@ -421,6 +516,115 @@ def outlook(symbols, cache=".cache", period="10y", horizon=OUTLOOK_HORIZON, back
             "probBigger": round(prob, 4), "asOf": as_of,
             # 先 horizon 日の値動きの目安 (±1標準偏差)。過去の検証ではおよそ3回に2回この幅に収まった
             "expectedMove": None if sym not in moves else round(moves[sym], 4),
+            "expectedMove1w": None if sym not in moves_1w else round(moves_1w[sym], 4),  # 先5営業日の目安
+            # 80%の確率で収まる範囲 (騰落率)。range80=0.3 なら -30%〜+30%
+            "range80": None if sym not in moves else round(moves[sym] * RANGE80.get(horizon, 1.4), 4),
+            "range80_1w": None if sym not in moves_1w else round(moves_1w[sym] * RANGE80[5], 4),
+            # 直近1年の答え合わせ: range80 に実際の騰落率が収まった割合 (80% に近いほど正直、低いと幅が小さすぎ)
+            "rangeBacktest": move_bt.get(sym),
+            "nextEarnings": dates[sym][-1] if sym in dates else (next_earnings or {}).get(sym),
+            # 次の決算の日 (前日の終値→翌日の終値) の動きの目安。typical は半分の確率でこれ以内、range80 は80%
+            "earningsMove": (earn.earnings_move(*closes[sym], past[sym], ratio) if sym in closes and past.get(sym)
+                             else None),
+            "backtest": {k: (round(v, 4) if isinstance(v, float) else v) for k, v in bt.items()
+                         if k in ("days", "accuracy", "baseline", "start_date", "end_date")},
+        }
+    return out
+
+
+# ---- 日本株の今朝の予報 ----
+# 日本の寄り付き前 (朝) には、前の晩の米国市場が引けている。その動きで「今日の終値が昨日の終値より上か」を予報する。
+# 2022年6月〜の検証で日本株16銘柄 58.9% (基準 52.0%)、東京エレクトロン 64%・アドバンテスト 66%。
+# ただし寄り付き→引けでは基準と同じ (前夜の動きは寄り付きの値段に織り込まれる) なので、売買の判断には使えない。
+OVERNIGHT = ["^GSPC", "^SOX", "^VIX", "NVDA", "AMAT", "LRCX"]  # ドル円は日足の締めが朝8時ごろで、朝の時点では未確定なので使わない
+
+
+def _next_dates(s):
+    """各行の「次の日本の営業日」。最後の行は次の平日。"""
+    nd = _np().empty(len(s.dates), dtype=s.dates.dtype)
+    nd[:-1] = s.dates[1:]
+    last = datetime.date.fromisoformat(s.dates[-1]) + datetime.timedelta(days=1)
+    while last.weekday() >= 5:
+        last += datetime.timedelta(days=1)
+    nd[-1] = last.isoformat()
+    return nd
+
+
+def overnight_features(s, us):
+    """i 日目の行に、i+1 日目の寄り付き前に引けている米国の値動き (i 日目の夜の取引) を付ける。"""
+    nd = _next_dates(s)
+    f = {}
+    for sym, u in us.items():
+        idx = _asof(u.dates, nd, strict=True)
+        name = "on_" + sym.strip("^").lower()
+        f[name] = _take(_ret(u.close, 1), idx)
+        if sym in ("^SOX", "^GSPC"):
+            f[name + "_2"] = _take(_ret(u.close, 2), idx)
+    return f
+
+
+def predict_range_today(pan, series, targets, warmup=120):
+    """前夜の米国の動きを材料に、今日の高値と安値の幅 (log(高値/安値)) を予測する。{銘柄: (今日の目安, 直近20日の平均)}。"""
+    np = _np()
+    import lightgbm
+    rng = np.concatenate([np.append(np.log(s.high[1:] / s.low[1:]), np.nan)[warmup:] for s in series])
+    base = np.concatenate([_mean(np.log(s.high / s.low), 20)[warmup:] for s in series])
+    ok = np.isfinite(rng) & (rng > 0) & np.isfinite(base) & (base > 0)
+    y = np.where(ok, np.log(np.where(ok, rng, 1) / np.where(ok, base, 1)), np.nan)
+    params = dict(LGBM_PARAMS, objective="regression_l1", seed=0, num_threads=0)
+    rounds = params.pop("n_estimators")
+    model = lightgbm.train(params, lightgbm.Dataset(pan.X[ok], label=y[ok]), num_boost_round=rounds)
+    out = {}
+    for sym in targets:
+        idx = np.where(pan.symbols == sym)[0]
+        if len(idx) and base[idx[-1]] > 0:
+            b = float(base[idx[-1]])
+            out[sym] = (round(float(np.expm1(b * np.exp(model.predict(pan.X[idx[-1:]])[0]))), 4), round(float(np.expm1(b)), 4))
+    return out
+
+
+def morning_japan(symbols, cache=".cache", period="10y", backtest_from=None):
+    """日本株ごとに「今日の終値が前の営業日の終値より上か」の確率を、前夜の米国市場から出す。
+
+    前夜の米国市場がまだ引けていない (最新の日本の終値より後の米国の取引が無い) ときは出さない。
+    """
+    np = _np()
+    jp = [s for s in symbols if market_of(s) == "jp"]
+    if not jp:
+        return {}
+    universe = jp + [s for s in EXTRA_UNIVERSE if market_of(s) == "jp" and s not in jp]
+    series, ctx, _ = load_universe(universe, cache, period)
+    us = {}
+    for sym in OVERNIGHT:
+        try:
+            us[sym] = ctx[sym] if sym in ctx else Series(sym, data.load_or_fetch(sym, cache, period))
+        except Exception:
+            pass
+    pan = Panel(series, ctx, horizon=1, target="direction", extra_features=lambda s: overnight_features(s, us))
+    if backtest_from is None:
+        backtest_from = (datetime.date.today() - datetime.timedelta(days=365)).isoformat()
+    stats = score(pan, walk_forward(pan, backtest_from, "lgbm", test_symbols=jp, min_train=1000), jp)
+    latest = predict_latest(pan, [s for s in series if s.symbol in jp])
+    us_last = max(u.dates[-1] for u in us.values()) if us else ""
+    try:
+        ranges = predict_range_today(pan, series, jp)
+    except Exception:
+        ranges = {}
+    out = {}
+    for sym in jp:
+        if sym not in latest:
+            continue
+        prob, as_of = latest[sym]
+        if us_last < as_of:  # 日本の最新の終値のあとの米国の取引がまだ終わっていない
+            continue
+        bt = stats.get(sym, {})
+        out[sym] = {
+            "label": "今日の終値が %s の終値より上か (前夜の米国市場から)" % as_of,
+            "probUp": round(prob, 4), "direction": "上昇" if prob > 0.5 else "下落",
+            "baseClose": as_of, "usSession": us_last,
+            "note": "前夜の動きは寄り付きの値段にほぼ織り込まれるので、寄り付きで買って儲かるという意味ではありません。",
+            # 今日の高値と安値の幅の目安 (騰落率) と、直近20日の平均の幅。2022年6月〜の検証で誤差 38.3%→34.2%
+            "rangeToday": ranges.get(sym, (None, None))[0], "usualRange": ranges.get(sym, (None, None))[1],
             "backtest": {k: (round(v, 4) if isinstance(v, float) else v) for k, v in bt.items()
                          if k in ("days", "accuracy", "baseline", "start_date", "end_date")},
         }

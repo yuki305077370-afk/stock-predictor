@@ -37,6 +37,20 @@ def load_news(atlas_dir):
     return {s["symbol"]: s.get("news", []) for s in data.get("stocks", []) if "symbol" in s}
 
 
+def load_next_earnings(atlas_dir):
+    """data.json にある次の決算日 {symbol: "YYYY-MM-DD"} (Yahoo の nextEarnings)。"""
+    try:
+        data = json.loads((Path(atlas_dir) / "data.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    out = {}
+    for s in data.get("stocks", []):
+        ts = (s.get("metrics") or {}).get("nextEarnings")
+        if "symbol" in s and ts:
+            out[s["symbol"]] = datetime.date.fromtimestamp(ts).isoformat()
+    return out
+
+
 def write_predictions(atlas_dir, predictions):
     path = Path(atlas_dir) / "predictions.json"
     payload = {"date": datetime.date.today().isoformat(),

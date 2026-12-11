@@ -188,7 +188,7 @@ class PredictAndCliTest(unittest.TestCase):
             (d / "brief.py").write_text(BRIEF, encoding="utf-8")
             csv_path = str(d / "t.csv")
             data.save_csv(random_walk(300, seed=7), csv_path)
-            text = self.run_cli("watchlist", "--atlas", tmp, "--csv", csv_path, "--write", "--cache", "", "--no-news")
+            text = self.run_cli("watchlist", "--atlas", tmp, "--csv", csv_path, "--write", "--cache", "", "--no-news", "--history", "")
             self.assertIn("オリエンタルランド", text)
             saved = json.loads((d / "predictions.json").read_text(encoding="utf-8"))
             self.assertEqual([p["symbol"] for p in saved["predictions"]], ["NVDA", "4661.T"])

@@ -59,6 +59,15 @@ class PanelTest(unittest.TestCase):
         self.assertLess(moves["CALM"], 0.06)
         self.assertGreater(moves["WILD"], 0.06)
 
+    def test_overnight_uses_us_session_before_next_japan_day(self):
+        jp = self.P.Series("8035.T", make_bars([0.01] * 5))  # 2024-01-01〜01-05
+        us_bars = make_bars([0.01, 0.02, 0.03, 0.04, 0.05, 0.06])  # 01-01〜01-07
+        f = self.P.overnight_features(jp, {"^SOX": self.P.Series("^SOX", us_bars)})["on_sox"]
+        # 01-02 の行 → 次の日本の営業日 01-03 より前の米国 (01-02 の取引、+1%)
+        self.assertAlmostEqual(f[1], 0.01)
+        # 最後の 01-05 (金) の行 → 次は 01-08 (月)、それより前の米国の最新 01-07 (+6%)
+        self.assertAlmostEqual(f[-1], 0.06)
+
 
 if __name__ == "__main__":
     unittest.main()
