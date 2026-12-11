@@ -123,6 +123,14 @@ def _add_outlook(args, preds):
     for p in preds:
         if p.get("symbol") in found:
             p["outlook"] = found[p["symbol"]]
+    try:
+        morning = panel.morning_japan(symbols, args.cache, "10y")
+    except Exception as e:
+        print("日本株の今朝の予報はできませんでした: %s" % e, file=sys.stderr)
+        morning = {}
+    for p in preds:
+        if p.get("symbol") in morning:
+            p["morning"] = morning[p["symbol"]]
 
 
 def cmd_evaluate(args):

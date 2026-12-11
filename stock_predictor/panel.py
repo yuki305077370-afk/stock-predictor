@@ -241,7 +241,8 @@ def labels(s, ctx, horizon, target):
 class Panel:
     """全銘柄の特徴量と答えを縦に積んだ表。"""
 
-    def __init__(self, series, ctx, horizon=20, target="direction", warmup=120, earnings=None):
+    def __init__(self, series, ctx, horizon=20, target="direction", warmup=120, earnings=None,
+                 extra_features=None):
         np = _np()
         self.horizon, self.target = horizon, target
         cols, rows = None, []
@@ -250,6 +251,8 @@ class Panel:
             f.update(context_features(s, ctx))
             if earnings is not None:  # {銘柄: [決算日, ...]}。値動きの大きさの予測で使う
                 f.update(earnings_features(s, earnings.get(s.symbol), horizon))
+            if extra_features is not None:  # s を受け取って {名前: 配列} を返す関数
+                f.update(extra_features(s))
             y, end, fwd = labels(s, ctx, horizon, target)
             if cols is None:
                 cols = sorted(f)
@@ -466,6 +469,79 @@ def outlook(symbols, cache=".cache", period="10y", horizon=OUTLOOK_HORIZON, back
             "expectedMove": None if sym not in moves else round(moves[sym], 4),
             "expectedMove1w": None if sym not in moves_1w else round(moves_1w[sym], 4),  # 先5営業日の目安
             "nextEarnings": dates[sym][-1] if sym in dates else (next_earnings or {}).get(sym),
+            "backtest": {k: (round(v, 4) if isinstance(v, float) else v) for k, v in bt.items()
+                         if k in ("days", "accuracy", "baseline", "start_date", "end_date")},
+        }
+    return out
+
+
+# ---- 日本株の今朝の予報 ----
+# 日本の寄り付き前 (朝) には、前の晩の米国市場が引けている。その動きで「今日の終値が昨日の終値より上か」を予報する。
+# 2022年6月〜の検証で日本株16銘柄 58.9% (基準 52.0%)、東京エレクトロン 64%・アドバンテスト 66%。
+# ただし寄り付き→引けでは基準と同じ (前夜の動きは寄り付きの値段に織り込まれる) なので、売買の判断には使えない。
+OVERNIGHT = ["^GSPC", "^SOX", "^VIX", "NVDA", "AMAT", "LRCX"]  # ドル円は日足の締めが朝8時ごろで、朝の時点では未確定なので使わない
+
+
+def _next_dates(s):
+    """各行の「次の日本の営業日」。最後の行は次の平日。"""
+    nd = _np().empty(len(s.dates), dtype=s.dates.dtype)
+    nd[:-1] = s.dates[1:]
+    last = datetime.date.fromisoformat(s.dates[-1]) + datetime.timedelta(days=1)
+    while last.weekday() >= 5:
+        last += datetime.timedelta(days=1)
+    nd[-1] = last.isoformat()
+    return nd
+
+
+def overnight_features(s, us):
+    """i 日目の行に、i+1 日目の寄り付き前に引けている米国の値動き (i 日目の夜の取引) を付ける。"""
+    nd = _next_dates(s)
+    f = {}
+    for sym, u in us.items():
+        idx = _asof(u.dates, nd, strict=True)
+        name = "on_" + sym.strip("^").lower()
+        f[name] = _take(_ret(u.close, 1), idx)
+        if sym in ("^SOX", "^GSPC"):
+            f[name + "_2"] = _take(_ret(u.close, 2), idx)
+    return f
+
+
+def morning_japan(symbols, cache=".cache", period="10y", backtest_from=None):
+    """日本株ごとに「今日の終値が前の営業日の終値より上か」の確率を、前夜の米国市場から出す。
+
+    前夜の米国市場がまだ引けていない (最新の日本の終値より後の米国の取引が無い) ときは出さない。
+    """
+    np = _np()
+    jp = [s for s in symbols if market_of(s) == "jp"]
+    if not jp:
+        return {}
+    universe = jp + [s for s in EXTRA_UNIVERSE if market_of(s) == "jp" and s not in jp]
+    series, ctx, _ = load_universe(universe, cache, period)
+    us = {}
+    for sym in OVERNIGHT:
+        try:
+            us[sym] = ctx[sym] if sym in ctx else Series(sym, data.load_or_fetch(sym, cache, period))
+        except Exception:
+            pass
+    pan = Panel(series, ctx, horizon=1, target="direction", extra_features=lambda s: overnight_features(s, us))
+    if backtest_from is None:
+        backtest_from = (datetime.date.today() - datetime.timedelta(days=365)).isoformat()
+    stats = score(pan, walk_forward(pan, backtest_from, "lgbm", test_symbols=jp, min_train=1000), jp)
+    latest = predict_latest(pan, [s for s in series if s.symbol in jp])
+    us_last = max(u.dates[-1] for u in us.values()) if us else ""
+    out = {}
+    for sym in jp:
+        if sym not in latest:
+            continue
+        prob, as_of = latest[sym]
+        if us_last < as_of:  # 日本の最新の終値のあとの米国の取引がまだ終わっていない
+            continue
+        bt = stats.get(sym, {})
+        out[sym] = {
+            "label": "今日の終値が %s の終値より上か (前夜の米国市場から)" % as_of,
+            "probUp": round(prob, 4), "direction": "上昇" if prob > 0.5 else "下落",
+            "baseClose": as_of, "usSession": us_last,
+            "note": "前夜の動きは寄り付きの値段にほぼ織り込まれるので、寄り付きで買って儲かるという意味ではありません。",
             "backtest": {k: (round(v, 4) if isinstance(v, float) else v) for k, v in bt.items()
                          if k in ("days", "accuracy", "baseline", "start_date", "end_date")},
         }
