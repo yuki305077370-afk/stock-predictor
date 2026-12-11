@@ -10,7 +10,7 @@ import argparse
 import json
 import sys
 
-from . import atlas, data, grade, news
+from . import atlas, data, dividends, grade, news
 from .backtest import run_backtest
 from .models import MODELS, make_model
 from .predict import predict_symbol
@@ -65,6 +65,11 @@ def _print_predictions(preds):
         if "news" in p:
             line += "  ニュース %+.2f (%d件)" % (p["news"]["score"], p["news"]["count"])
         print(line)
+        ex = p.get("exDividend")
+        if ex and ex["businessDaysUntil"] <= 5:
+            when = "今日" if ex["businessDaysUntil"] == 0 else "%d営業日後" % ex["businessDaysUntil"]
+            print("%-8s   %s (%s ごろ) は配当落ち日: 配当 %.1f円の分、約%.1f%% 安く始まるのが普通です (損ではありません)" % (
+                "", when, ex["exDate"], ex["amount"], ex["dropPct"] * 100))
     print(DISCLAIMER)
 
 
@@ -84,7 +89,22 @@ def _predict_many(args, items, news_map=None, news_query=None):
             preds.append(predict_symbol(symbol, bars, args.model, headlines, name=name))
         except Exception as e:
             preds.append({"symbol": symbol, "name": name, "error": str(e)})
+            continue
+        _add_ex_dividend(args, preds[-1])
     return preds
+
+
+def _add_ex_dividend(args, pred):
+    """日本株なら、次の配当落ち日の目安を "exDividend" として足す。取れなければ何もしない。"""
+    if not pred["symbol"].endswith(".T") or getattr(args, "csv", None):
+        return
+    try:
+        ex = dividends.next_ex_dividend(dividends.fetch_dividends(pred["symbol"], args.cache), pred["close"])
+    except Exception:
+        return
+    if ex:
+        ex["dropPct"] = round(ex["dropPct"], 4)
+        pred["exDividend"] = ex
 
 
 def cmd_predict(args):
