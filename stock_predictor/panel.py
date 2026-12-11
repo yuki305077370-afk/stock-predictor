@@ -392,6 +392,9 @@ def predict_latest(panel, series, model_name="lgbm"):
 
 
 OUTLOOK_HORIZON = 20
+# 「80%の確率でこの範囲」にするための ±1σ への掛け目。株価は正規分布より大きく動く日が多いので 1.28 では足りない。
+# 2022年6月〜2023年5月の予測の実績で決め、2023年6月以降で 20日先 79.4%・5日先 77.7% 収まった
+RANGE80 = {20: 1.40, 5: 1.60}
 
 
 def _vol_series(s, horizon):
@@ -468,6 +471,9 @@ def outlook(symbols, cache=".cache", period="10y", horizon=OUTLOOK_HORIZON, back
             # 先 horizon 日の値動きの目安 (±1標準偏差)。過去の検証ではおよそ3回に2回この幅に収まった
             "expectedMove": None if sym not in moves else round(moves[sym], 4),
             "expectedMove1w": None if sym not in moves_1w else round(moves_1w[sym], 4),  # 先5営業日の目安
+            # 80%の確率で収まる範囲 (騰落率)。range80=0.3 なら -30%〜+30%
+            "range80": None if sym not in moves else round(moves[sym] * RANGE80.get(horizon, 1.4), 4),
+            "range80_1w": None if sym not in moves_1w else round(moves_1w[sym] * RANGE80[5], 4),
             "nextEarnings": dates[sym][-1] if sym in dates else (next_earnings or {}).get(sym),
             "backtest": {k: (round(v, 4) if isinstance(v, float) else v) for k, v in bt.items()
                          if k in ("days", "accuracy", "baseline", "start_date", "end_date")},
