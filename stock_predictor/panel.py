@@ -392,9 +392,40 @@ def predict_latest(panel, series, model_name="lgbm"):
 
 
 OUTLOOK_HORIZON = 20
-# 「80%の確率でこの範囲」にするための ±1σ への掛け目。株価は正規分布より大きく動く日が多いので 1.28 では足りない。
-# 2022年6月〜2023年5月の予測の実績で決め、2023年6月以降で 20日先 79.4%・5日先 77.7% 収まった
-RANGE80 = {20: 1.40, 5: 1.60}
+# 「80%の確率でこの範囲」(range80)。モデルの予測と、直近120日・250日のブレの3つの幾何平均に掛け目を掛ける。
+# 区間スコア (幅が狭いほど良く、はみ出すと罰点) で比べると、モデルだけより 20日先で約3%、5日先で約1.5% 良かった
+# (2022年6月〜。前半・後半のどちらでも悪くならない)。株価は正規分布より大きく動く日が多いので掛け目は 1.28 より大きい。
+# 半導体株はまとめて大きく動くことがあるので掛け目を分ける。掛け目は 2019年6月〜2022年5月の予測の実績で決めた。
+RANGE80 = {20: {"semi": 1.27, "other": 1.20}, 5: {"semi": 1.32, "other": 1.27}}
+SEMICONDUCTORS = {"NVDA", "MU", "MRVL", "AMD", "AVGO", "TSM", "AMAT", "LRCX", "KLAC", "INTC", "QCOM", "ASML",
+                  "8035.T", "6857.T", "285A.T", "6146.T", "6920.T", "6723.T"}
+
+
+def _range80_factor(symbol, horizon):
+    k = RANGE80.get(horizon, RANGE80[20])
+    return k["semi"] if symbol in SEMICONDUCTORS else k["other"]
+
+
+def _long_vols(s):
+    """各日の直近120日と250日の日々の騰落率の標準偏差 (足りなければ NaN)。"""
+    np = _np()
+    r = np.nan_to_num(_ret(s.close, 1))
+    return _std(r, 120), _std(r, 250)
+
+
+def blend_sigma(model_daily, v120, v250):
+    """モデルの1日あたりのブレと、直近120日・250日のブレの幾何平均。長い方が無ければある分だけで。"""
+    np = _np()
+    parts = np.array([model_daily, v120, v250], dtype=float)
+    ok = np.isfinite(parts) & (parts > 0)
+    return float(np.exp(np.log(parts[ok]).mean())) if ok.any() else float("nan")
+
+
+def range80(s, model_move, horizon):
+    """銘柄 s の先 horizon 日の 80% の範囲 (騰落率)。model_move は predict_move の値 (±1σ)。"""
+    v120, v250 = _long_vols(s)
+    daily = blend_sigma(model_move / horizon ** 0.5, v120[-1], v250[-1])
+    return daily * horizon ** 0.5 * _range80_factor(s.symbol, horizon)
 
 
 def _vol_series(s, horizon):
@@ -443,6 +474,8 @@ def move_backtest(panel, series, targets, horizon, start, warmup=120):
     future = np.concatenate([_vol_series(s, horizon)[1][warmup:] for s in series])
     fwd = np.concatenate([np.append(s.close[horizon:] / s.close[:-horizon] - 1, np.full(horizon, np.nan))[warmup:]
                           for s in series])
+    v120 = np.concatenate([_long_vols(s)[0][warmup:] for s in series])
+    v250 = np.concatenate([_long_vols(s)[1][warmup:] for s in series])
     ok = (past > 0) & (future > 0)
     with np.errstate(all="ignore"):
         y = np.log(future) - np.log(past)
@@ -455,8 +488,11 @@ def move_backtest(panel, series, targets, horizon, start, warmup=120):
         te = want & np.char.startswith(panel.dates.astype(str), m)
         tr = ok & (panel.label_end < m + "-01") & (panel.label_end != "")
         bst = lightgbm.train(params, lightgbm.Dataset(panel.X[tr], label=y[tr]), num_boost_round=rounds)
-        band = past[te] * np.exp(bst.predict(panel.X[te])) * horizon ** 0.5 * RANGE80.get(horizon, 1.4)
-        hit[te] = np.abs(fwd[te]) <= band
+        model = past[te] * np.exp(bst.predict(panel.X[te]))
+        for j, i in enumerate(np.where(te)[0]):
+            band = (blend_sigma(model[j], v120[i], v250[i]) * horizon ** 0.5
+                    * _range80_factor(str(panel.symbols[i]), horizon))
+            hit[i] = abs(fwd[i]) <= band
     out = {}
     for sym in names:
         k = (panel.symbols == sym) & np.isfinite(hit)
@@ -492,6 +528,7 @@ def outlook(symbols, cache=".cache", period="10y", horizon=OUTLOOK_HORIZON, back
         backtest_from = (datetime.date.today() - datetime.timedelta(days=365)).isoformat()
     stats = score(pan, walk_forward(pan, backtest_from, "lgbm", test_symbols=symbols), symbols)
     mine = [s for s in series if s.symbol in symbols]
+    by_sym = {s.symbol: s for s in series}
     latest = predict_latest(pan, mine)
     moves = predict_move(pan, series, mine, horizon)
     week = Panel(series, ctx, horizon=5, target="volatility", earnings=dates)
@@ -518,8 +555,8 @@ def outlook(symbols, cache=".cache", period="10y", horizon=OUTLOOK_HORIZON, back
             "expectedMove": None if sym not in moves else round(moves[sym], 4),
             "expectedMove1w": None if sym not in moves_1w else round(moves_1w[sym], 4),  # 先5営業日の目安
             # 80%の確率で収まる範囲 (騰落率)。range80=0.3 なら -30%〜+30%
-            "range80": None if sym not in moves else round(moves[sym] * RANGE80.get(horizon, 1.4), 4),
-            "range80_1w": None if sym not in moves_1w else round(moves_1w[sym] * RANGE80[5], 4),
+            "range80": None if sym not in moves else round(range80(by_sym[sym], moves[sym], horizon), 4),
+            "range80_1w": None if sym not in moves_1w else round(range80(by_sym[sym], moves_1w[sym], 5), 4),
             # 直近1年の答え合わせ: range80 に実際の騰落率が収まった割合 (80% に近いほど正直、低いと幅が小さすぎ)
             "rangeBacktest": move_bt.get(sym),
             "nextEarnings": dates[sym][-1] if sym in dates else (next_earnings or {}).get(sym),

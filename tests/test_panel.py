@@ -68,6 +68,15 @@ class PanelTest(unittest.TestCase):
         # 最後の 01-05 (金) の行 → 次は 01-08 (月)、それより前の米国の最新 01-07 (+6%)
         self.assertAlmostEqual(f[-1], 0.06)
 
+    def test_blend_sigma_and_range80(self):
+        self.assertAlmostEqual(self.P.blend_sigma(0.01, 0.02, 0.04), 0.02)
+        self.assertAlmostEqual(self.P.blend_sigma(0.01, 0.04, float("nan")), 0.02)  # 250日に足りない銘柄
+        s = self.P.Series("NVDA", make_bars([0.01, -0.01] * 150))
+        r = self.P.range80(s, 0.05, 5)
+        self.assertGreater(r, 0)
+        other = self.P.range80(self.P.Series("4661.T", make_bars([0.01, -0.01] * 150)), 0.05, 5)
+        self.assertGreater(r, other)  # 半導体は掛け目が大きい
+
 
 if __name__ == "__main__":
     unittest.main()
